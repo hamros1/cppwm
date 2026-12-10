@@ -1,6 +1,6 @@
 CXXFLAGS ?= -O2 -Wall -Wextra -Wpedantic
 PKG_CONFIG ?= pkg-config
-X11_PACKAGES := x11 xrandr xinerama
+X11_PACKAGES := x11 xrandr xinerama xft
 X11_CFLAGS = $(shell $(PKG_CONFIG) --cflags $(X11_PACKAGES))
 X11_LIBS = $(shell $(PKG_CONFIG) --libs $(X11_PACKAGES))
 

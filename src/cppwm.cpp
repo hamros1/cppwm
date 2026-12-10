@@ -1,4 +1,5 @@
 #include <X11/Xatom.h>
+#include <X11/Xft/Xft.h>
 #include <X11/Xlib.h>
 #include <X11/Xproto.h>
 #include <X11/Xutil.h>
@@ -8,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <clocale>
 #include <compare>
 #include <csignal>
@@ -15,7 +17,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <format>
+#include <fstream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -23,6 +29,7 @@
 #include <regex>
 #include <set>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -36,6 +43,7 @@
 #include <poll.h>
 #include <spawn.h>
 #include <sys/signalfd.h>
+#include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -46,7 +54,7 @@ namespace views = std::views;
 using Tags = std::uint16_t;
 using Point = std::pair<int, int>;
 
-enum class Layout { tile, monocle, floating };
+enum class Layout { columns, tile, monocle, floating };
 enum class Direction { left, right, up, down };
 enum class Action {
     terminal, launcher, logout, close, quit, grow_master, shrink_master, promote,
@@ -79,7 +87,7 @@ constexpr std::array tag_keys{"1", "2", "3", "4", "5", "6", "7", "8", "9", "0"};
 static_assert(!tag_keys.empty() && tag_keys.size() <= 16);
 constexpr Tags all_tags = (1u << tag_keys.size()) - 1;
 constexpr Tags initial_view = 1;
-constexpr auto initial_layout = Layout::tile, alternate_layout = Layout::floating;
+constexpr auto initial_layout = Layout::columns, alternate_layout = Layout::floating;
 constexpr int master_count = 1, master_percent = 55, snap = 32;
 constexpr bool resize_hints = true, lock_fullscreen = true, show_bar = true;
 constexpr int move_button = Button1, resize_button = Button3, float_button = Button2;
@@ -89,8 +97,12 @@ constexpr int border = 2, bar_height = 34, padding = 5, tag_width = 28;
 static_assert(border >= 0 && border <= 65535);
 constexpr auto border_normal = "#222222", border_selected = "#285577";
 constexpr auto bar_background = "black", bar_foreground = "white";
-constexpr auto font = "-misc-fixed-medium-r-normal--*-160-*-*-*-*-iso10646-1,fixed";
-const Spawn launcher{{"dmenu_run"}};
+constexpr auto font = "monospace:size=16";
+constexpr bool show_system_status = true;
+constexpr auto status_interval = std::chrono::seconds{5};
+static_assert(status_interval.count() > 0);
+constexpr auto status_filesystem = "/", clock_format = "%Y-%m-%d %H:%M:%S";
+const Spawn launcher{{"dmenu_run", "-b"}};
 const std::vector<Rule> rules;
 
 struct Binding { const char* key; unsigned modifiers; Command command; };
@@ -110,7 +122,7 @@ const Binding keys[] = {
     {"Tab", mod, Action::previous_view}, {"Tab", mod | shift, Action::send_to_previous_view},
     {"i", mod, Action::grow_master}, {"d", mod | ctrl, Action::shrink_master},
     {"h", mod | ctrl, MasterWidth{-10}}, {"l", mod | ctrl, MasterWidth{10}},
-    {"t", mod, Layout::tile}, {"m", mod, Layout::monocle},
+    {"e", mod, Layout::columns}, {"t", mod, Layout::tile}, {"m", mod, Layout::monocle},
     {"f", mod, Action::toggle_fullscreen}, {"f", mod | ctrl, Layout::floating},
     {"space", mod, Action::toggle_focus_mode}, {"space", mod | ctrl, Action::previous_layout},
     {"space", mod | shift, Action::toggle_floating},
@@ -286,20 +298,93 @@ unsigned long color(Display* dpy, Colormap map, const char* name) {
     return screen.pixel;
 }
 
+std::string byte_size(std::uint64_t bytes) {
+    constexpr std::array units{"B", "kiB", "MiB", "GiB", "TiB", "PiB", "EiB"};
+    std::size_t unit = 0;
+    double size = static_cast<double>(bytes);
+    for (; size >= 1024 && unit + 1 < units.size(); ++unit) size /= 1024;
+    const int decimals = unit == 0 || size >= 100 ? 0 : size >= 10 ? 1 : 2;
+    return std::format("{:.{}f}{}", size, decimals, units[unit]);
+}
+
+std::string system_status() {
+    std::string status;
+    const auto append = [&](std::string_view field) {
+        if (!status.empty()) status += " | ";
+        status += field;
+    };
+
+    std::uint64_t ram_total = 0;
+    std::optional<std::uint64_t> ram_available;
+    std::ifstream meminfo{"/proc/meminfo"};
+    for (std::string line; std::getline(meminfo, line);) {
+        if (line.starts_with("MemTotal:") || line.starts_with("MemAvailable:")) {
+            std::istringstream entry{line};
+            std::string key;
+            if (std::uint64_t kib; entry >> key >> kib) {
+                if (key == "MemTotal:") ram_total = kib;
+                else ram_available = kib;
+            }
+        }
+        if (ram_total && ram_available) break;
+    }
+    if (ram_total && ram_available && ram_total >= *ram_available)
+        append(std::format("RAM {}/{}", byte_size((ram_total - *ram_available) * 1024),
+                           byte_size(ram_total * 1024)));
+
+    struct statvfs disk{};
+    if (statvfs(config::status_filesystem, &disk) == 0)
+        append(std::format("Disk {} free", byte_size(std::uint64_t{disk.f_bavail} * disk.f_frsize)));
+    if (double load; getloadavg(&load, 1) == 1) append(std::format("Load {:.2f}", load));
+
+    const auto now = std::time(nullptr);
+    std::tm local{};
+    char clock[128];
+    if (localtime_r(&now, &local) && std::strftime(clock, sizeof(clock), config::clock_format, &local))
+        append(clock);
+    return status;
+}
+
 class Bar {
+    struct Ink {
+        Display* dpy;
+        Visual* visual;
+        Colormap colormap;
+        XftColor value{};
+
+        Ink(Display* display, Visual* v, Colormap map, const char* name)
+            : dpy{display}, visual{v}, colormap{map} {
+            if (!XftColorAllocName(dpy, visual, colormap, name, &value))
+                throw std::runtime_error(std::string{"Cannot allocate bar color "} + name);
+        }
+        Ink(const Ink&) = delete;
+        Ink& operator=(const Ink&) = delete;
+        ~Ink() { XftColorFree(dpy, visual, colormap, &value); }
+    };
+
+    struct FontDeleter {
+        Display* dpy;
+        void operator()(XftFont* font) const { XftFontClose(dpy, font); }
+    };
+
     Display* dpy;
     Colormap colormap;
-    unsigned long background, foreground;
-    XFontSet font;
+    Visual* visual;
+    Ink background, foreground;
+    std::unique_ptr<XftFont, FontDeleter> font;
+    std::unique_ptr<XftDraw, decltype(&XftDrawDestroy)> drawing{nullptr, XftDrawDestroy};
     Window window_;
-    GC gc;
     bool shown = config::show_bar;
-    int width = 0, height_ = 0, baseline_offset = 0;
+    int width = 0, height_ = 0;
     Tags selected = 0, occupied = 0, urgent = 0;
     std::string symbol = "[]=", title, status;
 
     int text_width(std::string_view text) const {
-        return Xutf8TextEscapement(font, text.data(), static_cast<int>(text.size()));
+        if (text.empty()) return 0;
+        XGlyphInfo metrics{};
+        XftTextExtentsUtf8(dpy, font.get(), reinterpret_cast<const FcChar8*>(text.data()),
+                           static_cast<int>(text.size()), &metrics);
+        return metrics.xOff;
     }
     int symbol_width() const { return text_width(symbol) + 2 * config::padding; }
     int cell_width() const {
@@ -310,61 +395,65 @@ class Bar {
     int status_start() const {
         return status.empty() ? width : std::max(title_start(), width - text_width(status) - 2 * config::padding);
     }
-    void ink(unsigned long pixel) const { XSetForeground(dpy, gc, pixel); }
-    void fill(int x, int y, int w, int h) const { XFillRectangle(dpy, window_, gc, x, y, w, h); }
-    void text(std::string_view value, int x) const {
-        Xutf8DrawString(dpy, window_, font, gc, x, (height_ + baseline_offset) / 2,
-                        value.data(), static_cast<int>(value.size()));
+    void fill(const XftColor& ink, int x, int y, int w, int h) const {
+        XftDrawRect(drawing.get(), &ink, x, y, w, h);
     }
-    void field(std::string_view value, int x, int available) const {
+    void text(std::string_view value, int x, const XftColor& ink) const {
+        const int baseline = (height_ + font->ascent - font->descent) / 2;
+        XftDrawStringUtf8(drawing.get(), &ink, font.get(), x, baseline,
+                          reinterpret_cast<const FcChar8*>(value.data()), static_cast<int>(value.size()));
+    }
+    void field(std::string_view value, int x, int available, bool align_right = false) const {
         available -= 2 * config::padding;
         if (value.empty() || available <= 0) return;
         if (text_width(value) > available) {
             std::vector<std::size_t> boundaries{0};
-            // Only measure complete UTF-8 prefixes.
-            for (std::size_t i = 1; i < value.size(); ++i)
-                if ((static_cast<unsigned char>(value[i]) & 0xc0) != 0x80) boundaries.push_back(i);
-            const auto overflow = ranges::partition_point(boundaries, [&](std::size_t end) {
-                return text_width(value.substr(0, end)) <= available;
+            // Trim whole UTF-8 characters. Preserve the clock at the right edge.
+            for (std::size_t n = 1; n < value.size(); ++n) {
+                const auto edge = align_right ? value.size() - n : n;
+                if ((static_cast<unsigned char>(value[edge]) & 0xc0) != 0x80) boundaries.push_back(n);
+            }
+            const auto slice = [value, align_right](std::size_t n) {
+                return value.substr(align_right ? value.size() - n : 0, n);
+            };
+            const auto overflow = ranges::partition_point(boundaries, [&](std::size_t n) {
+                return text_width(slice(n)) <= available;
             });
-            value = value.substr(0, *std::prev(overflow));
+            value = slice(*std::prev(overflow));
         }
-        text(value, x + config::padding);
+        if (align_right) x += available - text_width(value);
+        if (!value.empty()) text(value, x + config::padding, foreground.value);
     }
 
 public:
     Bar(Display* display, Window root, Rect bounds)
         : dpy{display}, colormap{DefaultColormap(dpy, DefaultScreen(dpy))},
-          background{color(dpy, colormap, config::bar_background)},
-          foreground{color(dpy, colormap, config::bar_foreground)} {
-        char** missing = nullptr;
-        char* fallback = nullptr;
-        int count = 0;
-        font = XCreateFontSet(dpy, config::font, &missing, &count, &fallback);
-        if (missing) XFreeStringList(missing);
+          visual{DefaultVisual(dpy, DefaultScreen(dpy))},
+          background{dpy, visual, colormap, config::bar_background},
+          foreground{dpy, visual, colormap, config::bar_foreground},
+          font{XftFontOpenName(dpy, DefaultScreen(dpy), config::font), FontDeleter{dpy}} {
         if (!font) throw std::runtime_error("Cannot load the bar font");
-        const auto metrics = XExtentsOfFontSet(font)->max_logical_extent;
-        baseline_offset = -2 * metrics.y - metrics.height;
         XSetWindowAttributes attrs{};
-        attrs.background_pixel = background;
+        attrs.background_pixel = background.value.pixel;
         attrs.override_redirect = True;
         attrs.event_mask = ExposureMask | ButtonPressMask | EnterWindowMask;
         window_ = XCreateWindow(dpy, root, bounds.x, bounds.y, bounds.width, 1, 0,
                                 CopyFromParent, InputOutput, nullptr,
                                 CWBackPixel | CWOverrideRedirect | CWEventMask, &attrs);
         XStoreName(dpy, window_, "dwm tag bar");
-        gc = XCreateGC(dpy, window_, 0, nullptr);
+        drawing.reset(XftDrawCreate(dpy, window_, visual, colormap));
+        if (!drawing) {
+            XDestroyWindow(dpy, window_);
+            throw std::runtime_error("Cannot create the bar drawing context");
+        }
         resize(bounds);
     }
 
     Bar(const Bar&) = delete;
     Bar& operator=(const Bar&) = delete;
     ~Bar() {
-        XFreeFontSet(dpy, font);
-        XFreeGC(dpy, gc);
+        drawing.reset();
         XDestroyWindow(dpy, window_);
-        unsigned long pixels[]{background, foreground};
-        XFreeColors(dpy, colormap, pixels, 2, 0);
     }
 
     Window window() const { return window_; }
@@ -402,27 +491,22 @@ public:
     void draw() const {
         if (!height_) return;
         const int cell = cell_width();
-        ink(background);
-        fill(0, 0, width, height_);
+        fill(background.value, 0, 0, width, height_);
         for (std::size_t i = 0; i < config::tag_keys.size(); ++i) {
             const Tags tag = 1u << i;
             const int x = static_cast<int>(i) * cell;
-            if (selected & tag) {
-                ink(foreground);
-                fill(x, 0, cell, height_);
-            }
-            ink(selected & tag ? background : foreground);
-            if (urgent & tag) fill(x + cell / 4, 3, std::max(1, cell / 2), 2);
+            if (selected & tag) fill(foreground.value, x, 0, cell, height_);
+            const auto& ink = (selected & tag ? background : foreground).value;
+            if (urgent & tag) fill(ink, x + cell / 4, 3, std::max(1, cell / 2), 2);
             const auto label = std::to_string(i + 1);
-            if (const int size = text_width(label); cell >= size) text(label, x + (cell - size) / 2);
-            if (occupied & tag) fill(x + cell / 4, height_ - 3, cell - 2 * (cell / 4), 2);
+            if (const int size = text_width(label); cell >= size) text(label, x + (cell - size) / 2, ink);
+            if (occupied & tag) fill(ink, x + cell / 4, height_ - 3, cell - 2 * (cell / 4), 2);
         }
-        ink(foreground);
         const int layout = config::tag_keys.size() * cell, name = title_start(), right = status_start();
         field(symbol, layout, std::min(symbol_width(), width - layout));
         if (name >= width) return;
         field(title, name, right - name);
-        field(status, right, width - right);
+        field(status, right, width - right, true);
     }
 
     std::optional<Command> action(const XButtonEvent& e, unsigned modifiers) const {
@@ -582,6 +666,7 @@ class WindowManager {
     std::vector<std::unique_ptr<Monitor>> monitors;
     std::map<Window, std::unique_ptr<Client>> clients;
     std::vector<Window> mapping_order;
+    std::string built_in_status;
     Monitor* active = nullptr;
     Client* highlighted = nullptr;
     Window focus_window = None;
@@ -663,7 +748,8 @@ class WindowManager {
     }
 
     void update_status() {
-        const auto status = text_property(root, XA_WM_NAME);
+        auto status = text_property(root, XA_WM_NAME);
+        if (status.empty()) status = built_in_status;
         for (const auto& monitor : monitors) monitor->bar.set_status(status);
     }
 
@@ -675,7 +761,8 @@ class WindowManager {
             if (c->urgent) urgent |= c->tags;
             if (c->visible() && !monitor.floating(*c)) ++tiled;
         }
-        auto symbol = monitor.layout == Layout::monocle ? "[" + std::to_string(tiled) + "]"
+        auto symbol = monitor.layout == Layout::columns ? "|||"
+                      : monitor.layout == Layout::monocle ? "[" + std::to_string(tiled) + "]"
                       : monitor.layout == Layout::floating ? "><>" : "[]=";
         monitor.bar.update(monitor.view, used, urgent, std::move(symbol),
                            monitor.selected ? monitor.selected->title : "");
@@ -876,11 +963,28 @@ class WindowManager {
         place(c, {x, y, w, h}, area);
     }
 
-    std::vector<Client*> tiled(const Monitor& m) const {
+    std::vector<Client*> visible_clients(const Monitor& m) const {
         std::vector<Client*> result;
-        for (auto* c : m.clients)
-            if (c->visible() && !m.floating(*c)) result.push_back(c);
+        ranges::copy(m.clients | views::filter(&Client::visible), std::back_inserter(result));
+        // Clients are normally prepended. In columns, new windows go on the right.
+        if (m.layout == Layout::columns) ranges::reverse(result);
         return result;
+    }
+
+    std::vector<Client*> tiled(const Monitor& m) const {
+        auto result = visible_clients(m);
+        std::erase_if(result, [&](const Client* c) { return m.floating(*c); });
+        return result;
+    }
+
+    void tile_row(std::span<Client* const> row, Rect area) {
+        int x = area.x, remaining = static_cast<int>(row.size());
+        for (auto* c : row) {
+            const int width = (area.right() - x + remaining - 1) / remaining;
+            place(*c, {std::min(x, area.right() - 1), area.y, width, area.height}, area, true);
+            x += width;
+            --remaining;
+        }
     }
 
     void tile_column(std::span<Client* const> column, Rect frame, Rect area) {
@@ -899,7 +1003,9 @@ class WindowManager {
         for (auto* c : m.clients)
             if (!c->parent && c->visible() && m.floating(*c)) place_floating(*c, area);
         const auto tiles = tiled(m);
-        if (m.layout == Layout::monocle) {
+        if (m.layout == Layout::columns) {
+            tile_row(tiles, area);
+        } else if (m.layout == Layout::monocle) {
             for (auto* c : tiles) place(*c, area, area, true);
         } else if (m.master_count <= 0 || std::cmp_greater_equal(m.master_count, tiles.size())) {
             tile_column(tiles, area, area);
@@ -1369,7 +1475,7 @@ class WindowManager {
     void navigate(Navigate action, Time time) {
         auto& m = *active;
         auto* selected = m.selected;
-        if (m.layout != Layout::tile || !selected || m.floating(*selected)) return;
+        if (m.layout == Layout::monocle || !selected || m.floating(*selected)) return;
         std::optional<Rank> best;
         Client* target = nullptr;
         for (auto* c : tiled(m)) {
@@ -1387,11 +1493,7 @@ class WindowManager {
     void cycle(Cycle action, Time time) {
         auto& m = *active;
         if (config::lock_fullscreen && m.selected && m.selected->fullscreen()) return;
-        const auto candidates = action.reorder ? tiled(m) : [&] {
-            std::vector<Client*> visible;
-            for (auto* c : m.clients | views::filter(&Client::visible)) visible.push_back(c);
-            return visible;
-        }();
+        const auto candidates = action.reorder ? tiled(m) : visible_clients(m);
         if (candidates.empty()) return;
         const auto it = ranges::find(candidates, m.selected);
         if (action.reorder && (it == candidates.end() || candidates.size() < 2)) return;
@@ -1485,6 +1587,7 @@ class WindowManager {
                 if (m.layout == Layout::tile) arrange(m);
                 break;
             case Action::promote: {
+                if (m.layout == Layout::columns) break;
                 const auto tiles = tiled(m);
                 if (!selected || m.floating(*selected) || tiles.size() < 2) break;
                 auto* master = selected == tiles.front() ? tiles[1] : selected;
@@ -1720,8 +1823,17 @@ public:
 
     void run(int signal_fd) {
         scan();
+        using Clock = std::chrono::steady_clock;
+        auto status_due = Clock::now();
         pollfd fds[]{{ConnectionNumber(dpy), POLLIN, 0}, {signal_fd, POLLIN, 0}};
         while (running) {
+            if constexpr (config::show_system_status) {
+                if (Clock::now() >= status_due) {
+                    built_in_status = system_status();
+                    update_status();
+                    status_due = Clock::now() + config::status_interval;
+                }
+            }
             // Poll signals after a bounded batch so pointer traffic cannot starve shutdown.
             int handled = 0;
             while (running && handled < 128 && XPending(dpy)) {
@@ -1731,7 +1843,15 @@ public:
                 ++handled;
             }
             if (!running) break;
-            if (poll(fds, 2, handled == 128 ? 0 : -1) < 0) {
+            int timeout = handled == 128 ? 0 : -1;
+            if constexpr (config::show_system_status) {
+                if (timeout < 0) {
+                    const auto delay = std::chrono::ceil<std::chrono::milliseconds>(status_due - Clock::now());
+                    timeout = static_cast<int>(std::clamp(delay, std::chrono::milliseconds::zero(),
+                        std::chrono::milliseconds{std::numeric_limits<int>::max()}).count());
+                }
+            }
+            if (poll(fds, 2, timeout) < 0) {
                 if (errno == EINTR) continue;
                 throw std::system_error(errno, std::generic_category(), "poll");
             }
